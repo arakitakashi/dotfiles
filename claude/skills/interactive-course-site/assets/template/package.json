@@ -11,7 +11,8 @@
     "validate": "node scripts/validate-content.mjs",
     "capture": "node scripts/capture-steps.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "check": "npm run validate && npm test && npm run build && npm run smoke"
+    "check": "npm run validate && npm test && npm run build && npm run smoke",
+    "lab": "node scripts/lab.mjs"
   },
   "devDependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.0",
@@ -20,5 +21,8 @@
     "typescript": "^5.6.0",
     "vite": "^6.0.0",
     "vitest": "^2.1.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.12.0"
   }
 }

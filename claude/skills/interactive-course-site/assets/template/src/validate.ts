@@ -3,11 +3,13 @@
  * error = 壊れている・型から外れている（直すまで公開しない）
  * warn  = 型からの逸脱（意図があるなら残してよいが、理由を説明できること）
  */
-import type { Chapter, Course, Entity, Scene, Step } from './types';
+import type { Chapter, Course, Entity, FigureEntity, Hue, PropEntity, Scene, Step } from './types';
 import { diffScenes } from './engine/diff';
 import { shapeOf } from './engine/entities';
+import { FIGURE_HAIR, FIGURE_HOLDS, FIGURE_MAX, FLOW_SHAPES, PROP_MODELS, PROP_UNITS } from './engine/props';
 import { project } from './engine/project';
 import { plain, termsIn, xrefsIn } from './ui/richtext';
+import { findSecrets, matchOutput } from './ui/lab';
 
 export interface Issue {
   level: 'error' | 'warn';
@@ -17,6 +19,36 @@ export interface Issue {
 }
 
 const CHAPTERS: Chapter[] = ['setup', 'problem', 'solution', 'technique', 'tradeoff', 'insight', 'recap'];
+const KINDS: Entity['kind'][] = ['block', 'store', 'actor', 'figure', 'prop', 'zone', 'queue', 'panel', 'note', 'custom'];
+const HUES: Hue[] = ['sand', 'green', 'blue', 'violet', 'amber', 'red', 'teal', 'rose', 'slate'];
+const isInt = (n: unknown, lo: number, hi: number): boolean => Number.isInteger(n) && (n as number) >= lo && (n as number) <= hi;
+
+/** prop の指定の誤り（未知の絵、台数の範囲外）。メッセージの配列を返す */
+function propIssues(e: PropEntity): string[] {
+  const out: string[] = [];
+  if (!PROP_MODELS.includes(e.model)) {
+    out.push(`prop "${e.id}" の model "${e.model ?? ''}" は組み込みの絵にない（${PROP_MODELS.join(' / ')}）。題材固有の形は custom で描く`);
+    return out;
+  }
+  const lim = PROP_UNITS[e.model];
+  if (e.units != null) {
+    if (!lim) out.push(`prop "${e.id}"（${e.model}）は units を持たない。units は ${Object.keys(PROP_UNITS).join(' / ')} だけに付ける`);
+    else if (!isInt(e.units, lim[0], lim[1])) out.push(`prop "${e.id}" の units ${e.units} は範囲外（${e.model} は ${lim[0]}〜${lim[1]} の整数）`);
+  }
+  return out;
+}
+
+/** figure の指定の誤り（見た目の値、人数） */
+function figureIssues(e: FigureEntity): string[] {
+  const out: string[] = [];
+  const l = e.look ?? {};
+  if (l.outfit != null && !HUES.includes(l.outfit)) out.push(`figure "${e.id}" の look.outfit "${l.outfit}" は色（${HUES.join(' / ')}）ではない`);
+  if (l.hair != null && !FIGURE_HAIR.includes(l.hair)) out.push(`figure "${e.id}" の look.hair "${l.hair}" は不正（${FIGURE_HAIR.join(' / ')}）`);
+  if (l.skin != null && !isInt(l.skin, 1, 3)) out.push(`figure "${e.id}" の look.skin ${l.skin} は不正（1〜3）`);
+  if (l.holds != null && !FIGURE_HOLDS.includes(l.holds)) out.push(`figure "${e.id}" の look.holds "${l.holds}" は不正（${FIGURE_HOLDS.join(' / ')}）`);
+  if (e.count != null && !isInt(e.count, 1, FIGURE_MAX)) out.push(`figure "${e.id}" の count ${e.count} は範囲外（1〜${FIGURE_MAX} の整数。それより多い群衆は pill に人数を書く）`);
+  return out;
+}
 
 /** 分量の単位。日本語などは文字数、空白で区切る言語は語数で数える。 */
 function size(text: string, lang: string): number {
@@ -81,6 +113,7 @@ export function validateCourse(course: Course): Issue[] {
   const add = (level: Issue['level'], rule: string, where: string, message: string): void => { issues.push({ level, rule, where, message }); };
 
   if (!lessons.length) add('error', 'structure', course.id, 'レッスンがない');
+  for (const [k, def] of Object.entries(course.flowKinds)) if (!FLOW_SHAPES.includes(def.shape)) add('error', 'vocabulary', course.id, `粒子の種類 "${k}" の shape "${def.shape}" は不正（${FLOW_SHAPES.join(' / ')}）`);
   if (byId.size !== lessons.length) add('error', 'structure', course.id, 'レッスン id が重複している');
 
   lessons.forEach((l, li) => {
@@ -106,6 +139,76 @@ export function validateCourse(course: Course): Issue[] {
     for (const k of l.metrics) {
       const vals = new Set(l.steps.map((s) => JSON.stringify(s.metrics[k] ?? null)));
       if (vals.size < 2) add('warn', 'metrics', W, `指標 "${k}" がレッスンを通して一度も変わらない`);
+    }
+
+    if (course.mastery) {
+      const checks = l.checks ?? [];
+      if (!checks.length) add('error', 'checks', W, '理解度の管理が on なのに、確認問題（checks）がない');
+      else if (checks.length < 3 || checks.length > 6) add('warn', 'checks', W, `確認問題は 3〜6 問にする（3〜5 問が目安。現在 ${checks.length}）`);
+      checks.forEach((c, k) => {
+        const at = `${W} 確認問題 ${k + 1}`;
+        if (!c.question?.trim() || !c.explain?.trim()) add('error', 'checks', at, 'question か explain が空');
+        if (c.options.length < 2 || c.options.length > 4 || !(c.answer >= 0 && c.answer < c.options.length)) add('error', 'checks', at, '選択肢は 2〜4 個で、answer はその添字にする');
+        if (!(Number.isInteger(c.goal) && c.goal >= 0 && c.goal < l.goals.length)) add('error', 'checks', at, `goal ${c.goal} が Lesson.goals の範囲外（0 始まりの添字）`);
+      });
+      l.goals.forEach((g, gi) => { if (checks.length && !checks.some((c) => c.goal === gi)) add('warn', 'check-goal', W, `学習目標「${g.text}」を確かめる確認問題がない（AI の採点でしか理解度が上がらない）`); });
+    }
+
+    if (course.handsOn && l.lab) {
+      const lab = l.lab, at0 = `${W} ラボ`;
+      for (const [name, v] of [['title', lab.title], ['summary', lab.summary], ['cost', lab.cost]] as const) if (!v?.trim()) add('error', 'lab', at0, `${name} が空（費用がかからないなら cost に「なし」と書く）`);
+      if (!lab.requires?.length) add('error', 'lab', at0, 'requires がない。必要な道具と、版を確かめるコマンドを書く');
+      for (const r of lab.requires ?? []) if (!r.name?.trim() || !r.check?.trim()) add('error', 'lab', at0, 'requires の name か check が空');
+      if (!lab.cleanup?.run?.trim()) add('error', 'lab-cleanup', at0, '後片付け（cleanup.run）がない。起動したものを止め、作ったものを消すコマンドを書く');
+      const paths = new Set<string>();
+      for (const f of lab.files ?? []) {
+        if (!f.path || /^[/~]|(^|\/)\.\.(\/|$)|\\/.test(f.path) || !/^[\w./-]+$/.test(f.path)) add('error', 'lab-file', at0, `ファイルのパス「${f.path}」は、作業用のディレクトリからの相対パスにする（.. や絶対パスは使わない）`);
+        if (paths.has(f.path)) add('error', 'lab-file', at0, `ファイル「${f.path}」が重複している`);
+        paths.add(f.path);
+        if (!f.content?.trim()) add('error', 'lab-file', at0, `ファイル「${f.path}」の content が空`);
+        if (findSecrets(f.content ?? '').length) add('error', 'lab-secret', at0, `ファイル「${f.path}」に API キーらしい文字列がある。キーは読者が環境変数で渡す`);
+      }
+      const tasks = lab.tasks ?? [];
+      if (tasks.length < 2 || tasks.length > 10) add('error', 'lab', at0, `手順の数 ${tasks.length} は範囲外（2〜10）`);
+      else if (tasks.length < 3 || tasks.length > 8) add('warn', 'lab', at0, `手順は 3〜8 個にする（現在 ${tasks.length}）`);
+      if (tasks.length && !tasks.some((x) => x.kind === 'break')) add('warn', 'lab-break', at0, '「壊してみる」（kind: "break"）の手順がない。失敗を自分で起こす手順を 1 つ入れる');
+      if (tasks.length && !tasks.some((x) => x.predict)) add('warn', 'lab-predict', at0, '実行前の予測が 1 つもない。結果が直感に反する手順に置く');
+      if (tasks.length && tasks.filter((x) => x.expect).length * 2 < tasks.length) add('warn', 'lab-expect', at0, '出力を照合する手順が半分に満たない。自己申告は、照合が難しい手順だけにする');
+      tasks.forEach((x, k) => {
+        const at = `${W} ラボ ${k + 1}`;
+        if (!['do', 'break', 'explore'].includes(x.kind)) add('error', 'lab', at, `kind "${x.kind}" は不正`);
+        for (const [name, v] of [['title', x.title], ['why', x.why], ['explain', x.explain]] as const) if (!v?.trim()) add('error', 'lab', at, `${name} が空`);
+        if (!x.run?.trim() && x.kind !== 'explore') add('error', 'lab', at, 'run が空（コマンドを省けるのは kind: "explore" だけ）');
+        if (!x.run?.trim() && !x.hint?.trim()) add('warn', 'lab', at, 'コマンドのない手順には hint を付ける');
+        if (findSecrets(`${x.run ?? ''}\n${x.expect?.sample ?? ''}`).length) add('error', 'lab-secret', at, 'コマンドか出力の例に API キーらしい文字列がある');
+        if (x.goal != null && !(Number.isInteger(x.goal) && x.goal >= 0 && x.goal < l.goals.length)) add('error', 'lab', at, `goal ${x.goal} が Lesson.goals の範囲外（0 始まりの添字）`);
+        if (x.step != null && !(Number.isInteger(x.step) && x.step >= 1 && x.step <= l.steps.length)) add('error', 'lab', at, `step ${x.step} が範囲外（1 始まり）`);
+        if (x.predict) {
+          const p = x.predict;
+          if (p.options.length < 2 || p.options.length > 4 || !(p.answer >= 0 && p.answer < p.options.length)) add('error', 'lab-predict', at, '予測の選択肢は 2〜4 個で、answer はその添字にする');
+          if (!p.question?.trim() || !p.explain?.trim()) add('error', 'lab-predict', at, '予測の question か explain が空');
+        }
+        if (x.expect) {
+          const e = x.expect;
+          if (!e.checks?.length) add('error', 'lab-expect', at, 'expect.checks が空');
+          for (const c of e.checks ?? []) {
+            if (!c.label?.trim()) add('error', 'lab-expect', at, '照合の条件に label がない');
+            try { new RegExp(c.re, c.flags ?? 'm'); } catch { add('error', 'lab-expect', at, `正規表現「${c.re}」が不正`); }
+          }
+          if (!e.sample?.trim()) add('error', 'lab-sample', at, 'expect.sample が空。実際に実行して得た出力を貼る');
+          else {
+            const miss = matchOutput(e, e.sample).results.filter((r) => !r.ok).map((r) => r.label);
+            if (miss.length) add('error', 'lab-sample', at, `出力の例が、自分の条件を満たしていない（${miss.join(' / ')}）`);
+          }
+        }
+        const all = [x.title, x.why, x.explain, x.hint ?? '', x.predict?.question ?? '', x.predict?.explain ?? '', ...(x.predict?.options ?? []), ...(x.trouble ?? []).flatMap((y) => [y.symptom, y.fix])].join(' ');
+        for (const t of termsIn(all)) { usedTerms.add(t); if (!(t in course.glossary)) add('error', 'glossary', at, `用語「${t}」が Course.glossary にない`); }
+        for (const r of xrefsIn(all)) {
+          const target = byId.get(r.lesson);
+          if (!target || r.step < 1 || r.step > target.steps.length) add('error', 'xref', at, `リンク先 ${r.lesson}#${r.step} が存在しない`);
+        }
+      });
+      if (l.goals.length && tasks.length && !tasks.some((x) => x.goal != null)) add('warn', 'lab-goal', at0, 'どの手順も学習目標（goal）に結び付いていない');
     }
 
     let seenProblem = false;
@@ -156,6 +259,9 @@ export function validateCourse(course: Course): Issue[] {
         const ids = new Set(scene.entities.map((e) => e.id));
         if (ids.size !== scene.entities.length) add('error', 'scene-ref', at, 'エンティティ id が重複している');
         for (const e of scene.entities) {
+          if (!KINDS.includes(e.kind)) add('error', 'vocabulary', at, `"${e.id}" の kind "${e.kind}" は不正（${KINDS.join(' / ')}）`);
+          if (e.kind === 'prop') for (const m of propIssues(e)) add('error', 'prop', at, m);
+          if (e.kind === 'figure') for (const m of figureIssues(e)) add('error', 'figure', at, m);
           if (e.role && !course.roles[e.role]) add('error', 'vocabulary', at, `役割 "${e.role}" が Course.roles にない`);
           if (e.kind === 'custom' && !course.renderers?.[e.renderer]) add('error', 'vocabulary', at, `カスタム描画 "${e.renderer}" が Course.renderers にない`);
         }
@@ -177,6 +283,8 @@ export function validateCourse(course: Course): Issue[] {
       }
     });
   });
+
+  if (course.handsOn && !lessons.some((l) => l.lab)) add('error', 'lab', course.id, 'ハンズオンが on なのに、ラボ（Lesson.lab）のあるレッスンが 1 つもない');
 
   for (const t of Object.keys(course.glossary)) if (!usedTerms.has(t)) add('warn', 'glossary', course.id, `用語集の「${t}」が本文で一度も ==用語== として使われていない`);
   return issues;

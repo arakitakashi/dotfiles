@@ -2,6 +2,7 @@ import type { Course, Entity, Flow, Link, Scene } from '../types';
 import { diffScenes, linkKey } from './diff';
 import { clipToShape, pill, renderEntity, roundPoly, shapeOf, type Shape } from './entities';
 import { expandRoute, makeRng, pickBranch } from './flows';
+import { particleSvg } from './props';
 import { project, type Pt } from './project';
 import { T, Timeline, clamp, ease, lerp } from './tween';
 
@@ -517,9 +518,7 @@ export class Stage {
     const g = el('g', `pkt pkt--${def.shape}`);
     g.dataset.kind = kind;
     g.style.setProperty('--pk', `var(--h-${def.hue}-pk)`);
-    g.innerHTML = def.shape === 'square' ? '<rect x="-4.6" y="-4.6" width="9.2" height="9.2" rx="2.2"/>'
-      : def.shape === 'diamond' ? '<path d="M0-6 6 0 0 6-6 0z"/>'
-        : `<circle r="${def.shape === 'ring' ? 4.6 : 5}"/>`;
+    g.innerHTML = particleSvg(def.shape);
     (g as SVGGElement & { __route?: string[] }).__route = route;
     this.L.flows.appendChild(g);
     const p: Particle = { el: g, pts, len: polyLen(pts), d: 0, speed: (f.speed ?? 3) * 62, flow: f, back };

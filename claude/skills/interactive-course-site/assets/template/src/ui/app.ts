@@ -1,20 +1,32 @@
 import type { Course, Lesson, Module, Scene, Step } from '../types';
 import { Stage } from '../engine/stage';
 import { icon } from '../engine/icons';
+import { particleSvg } from '../engine/props';
 import { escapeHtml, rich } from './richtext';
 import { chapterLabel, levelLabel, strings, type Strings } from './i18n';
 import { courseStats, isLessonDone, loadProgress, markStep, recordAnswer, saveProgress, type Progress } from './progress';
 import { Palette } from './palette';
-import { renderCheatsheet, renderGlossary } from './pages';
+import { levelLabel as levelLabel2, renderCheatsheet, renderGlossary, renderMastery } from './pages';
+import { answerCheck, emptyMastery, lessonStatus, loadMastery, reconcile, recordVerdict, resetRound, saveMastery, type Mastery } from './mastery';
+import { TutorPanel } from './tutor-panel';
+import type { StepView } from './tutor';
+import { answerLabPredict, completeTask, emptyLab, findSecrets, firstOpenTask, goalPracticed, labContext, labProgress, loadLab, markCleaned, matchOutput, normalize, reconcileLab, resetTask, saveLab, type LabState } from './lab';
+import { cleanupHtml, labCard, progressPill, renderLab, renderLabs, taskHtml, type PasteState } from './lab-view';
 
 type Route =
   | { view: 'learn'; lesson: string; step: number }
   | { view: 'cheatsheet' }
+  | { view: 'mastery' }
+  | { view: 'labs' }
+  | { view: 'lab'; lesson: string }
   | { view: 'glossary'; term?: string };
 
 interface Flat { lesson: Lesson; module: Module; mi: number; li: number }
 
 const $ = <T extends Element = HTMLElement>(root: ParentNode, sel: string): T => root.querySelector(sel) as T;
+
+/** 凡例で、色付きの丸ではなく図と同じ絵で見せる粒子の形 */
+const PICTURE_SHAPES = new Set(['letter', 'sealed', 'coin', 'key']);
 
 export class App {
   private t: Strings;
@@ -27,6 +39,19 @@ export class App {
   private knobValues = new Map<string, Record<string, number>>();
   private shown: Record<string, number | string | null> = {};
   private palette: Palette;
+  private tutor: TutorPanel | null = null;
+  /** 理解度の管理（Course.mastery）。off のあいだは読み書きも表示もしない */
+  private masteryOn: boolean;
+  private mastery: Mastery;
+  /** ハンズオン（Course.handsOn）。off のあいだは読み書きも表示もしない */
+  private labOn: boolean;
+  private lab: LabState;
+  /** ラボを開いているあいだのレッスン（図のレッスン this.lesson とは別に持つ） */
+  private labLesson: Lesson | null = null;
+  /** 読者がいま触っている手順。AI に渡す文脈になる */
+  private labTask = 0;
+  /** 貼り付け欄の中身と照合の結果。保存しない */
+  private pastes = new Map<string, PasteState>();
   private reducedMq = matchMedia('(prefers-reduced-motion: reduce)');
   private dir: 1 | -1 = 1;
 
@@ -34,12 +59,22 @@ export class App {
     this.t = strings(course.lang);
     course.modules.forEach((module, mi) => module.lessons.forEach((lesson, li) => this.flat.push({ lesson, module, mi, li })));
     this.progress = loadProgress(`course:${course.id}`);
+    this.masteryOn = course.mastery === true;
+    // off のあいだは保存を読みも書きもしない。on なら、内容が変わったレッスンの古い記録を捨てる
+    this.mastery = this.masteryOn ? reconcile(loadMastery(`course:${course.id}:mastery`), course) : emptyMastery();
+    this.labOn = course.handsOn === true;
+    this.lab = this.labOn ? reconcileLab(loadLab(`course:${course.id}:lab`), course) : emptyLab();
     document.documentElement.lang = course.lang;
     document.documentElement.dir = /^(ar|he|fa|ur)\b/.test(course.lang) ? 'rtl' : 'ltr';
     document.documentElement.dataset.palette = course.theme;
     document.title = course.title.replace(/[{}]/g, '');
     this.root.innerHTML = this.shell();
     this.palette = new Palette(document.body, course, this.t, () => this.progress);
+    if (course.tutor !== false) this.tutor = new TutorPanel($(this.root, '.tutor'), course, this.t, () => this.tutorView(), this.masteryOn ? {
+      // 採点できるのは、読者が到達した学習目標だけ（まだ読んでいない内容を採点に渡さない）
+      goals: () => { const l = this.labLesson ?? this.lesson; if (!l) return []; const reached = (this.progress.reached[l.id] ?? -1) + 1; return l.goals.map((g, idx) => ({ idx, text: g.text, step: g.step })).filter((g) => g.step <= reached); },
+      record: (lessonId, goal, verdict, note) => { this.setMastery(recordVerdict(this.mastery, lessonId, goal, { verdict, note, at: Date.now() })); },
+    } : undefined);
     this.bind();
     // ページ内リンク（#guide など）はルートではないので無視する
     addEventListener('hashchange', () => { if (!location.hash || location.hash.startsWith('#/')) this.onRoute(); });
@@ -53,9 +88,12 @@ export class App {
     // 壊れた URL（不正な % 表記）でも落とさず、既定の行き先へ回す
     try { h = decodeURIComponent(location.hash.replace(/^#\/?/, '')); } catch { /* 既定へ */ }
     if (h.startsWith('~cheatsheet')) return { view: 'cheatsheet' };
+    if (this.masteryOn && h.startsWith('~mastery')) return { view: 'mastery' };
     if (h.startsWith('~glossary')) return { view: 'glossary', term: h.split('/')[1] };
-    const m = /^([\w-]+)(?:\/(\d+))?$/.exec(h);
+    if (this.labOn && h.startsWith('~labs')) return { view: 'labs' };
+    const m = /^([\w-]+)(?:\/(\d+|lab))?$/.exec(h);
     const found = m && this.flat.find((f) => f.lesson.id === m[1]);
+    if (found && m![2] === 'lab') return this.labOn && found.lesson.lab ? { view: 'lab', lesson: found.lesson.id } : { view: 'learn', lesson: found.lesson.id, step: 0 };
     if (found) return { view: 'learn', lesson: found.lesson.id, step: Math.min(found.lesson.steps.length, Math.max(1, Number(m![2] ?? 1))) - 1 };
     // 何も指定がなければ、前回の続きから始める（入口のページを挟まない）
     const last = this.progress.last && this.flat.find((f) => f.lesson.id === this.progress.last!.lesson);
@@ -69,11 +107,12 @@ export class App {
     const app = $(this.root, '.app');
     app.dataset.view = r.view;
     this.root.querySelectorAll<HTMLAnchorElement>('.nav a').forEach((a) => {
-      const on = a.dataset.view === r.view;
+      const on = a.dataset.view === (r.view === 'lab' ? 'labs' : r.view);
       a.classList.toggle('is-on', on);
       on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
     });
     this.closeDrawer();
+    this.labLesson = r.view === 'lab' ? this.flat.find((x) => x.lesson.id === r.lesson)!.lesson : null;
     if (r.view === 'learn') {
       const f = this.flat.find((x) => x.lesson.id === r.lesson)!;
       const lessonChanged = this.lesson !== f.lesson;
@@ -82,8 +121,17 @@ export class App {
       this.showStep(r.step, lessonChanged);
     } else {
       const page = $(this.root, '.page');
-      page.innerHTML = r.view === 'cheatsheet' ? renderCheatsheet(this.course, this.t) : renderGlossary(this.course, this.t);
+      if (r.view === 'lab') {
+        const f = this.flat.find((x) => x.lesson.id === r.lesson)!;
+        this.openModule = f.module.id;
+        this.labTask = firstOpenTask(this.lab, f.lesson);
+        page.innerHTML = renderLab(f.lesson, f.module, f.mi, this.t, this.lab, this.pastes, !!this.tutor);
+      } else page.innerHTML = r.view === 'cheatsheet' ? renderCheatsheet(this.course, this.t)
+        : r.view === 'mastery' ? renderMastery(this.course, this.t, this.progress, this.mastery, Date.now(), this.labOn ? (l, gi) => goalPracticed(this.lab, l, gi) : undefined)
+        : r.view === 'labs' ? renderLabs(this.course, this.t, this.lab)
+        : renderGlossary(this.course, this.t);
       this.renderSidebar();
+      if (r.view === 'lab') this.tutor?.sync();
       if (r.view === 'glossary' && r.term) {
         const target = page.querySelector<HTMLElement>(`[data-term="${CSS.escape(r.term)}"]`);
         target?.classList.add('is-target');
@@ -116,6 +164,8 @@ export class App {
       <a data-view="learn" href="#/" aria-label="${t.learn}" title="${t.learn}">${icon('book')}<span>${t.learn}</span></a>
       <a data-view="cheatsheet" href="#/~cheatsheet" aria-label="${t.cheatsheet}" title="${t.cheatsheet}">${icon('cheatsheet')}<span>${t.cheatsheet}</span></a>
       <a data-view="glossary" href="#/~glossary" aria-label="${t.glossary}" title="${t.glossary}">${icon('term')}<span>${t.glossary}</span></a>
+      ${this.labOn ? `<a data-view="labs" href="#/~labs" aria-label="${t.handsOn}" title="${t.handsOn}">${icon('terminal')}<span>${t.handsOn}</span></a>` : ''}
+      ${this.masteryOn ? `<a data-view="mastery" href="#/~mastery" aria-label="${t.mastery}" title="${t.mastery}">${icon('chart')}<span>${t.mastery}</span></a>` : ''}
     </nav>
     <button class="searchbtn" data-act="search" aria-label="${t.searchLabel}">${icon('search')}<span>${t.searchPlaceholder}</span><kbd>${mac ? '⌘' : 'Ctrl'} K</kbd></button>
     <button class="iconbtn" data-act="theme" aria-label="${t.themeDark}">${icon('moon', 17)}</button>
@@ -139,6 +189,7 @@ export class App {
   </main>
   <aside class="rail">
     <article class="guide" id="guide" tabindex="-1"></article>
+    ${this.course.tutor !== false ? `<section class="tutor" aria-label="${t.tutor}"></section>` : ''}
     <section class="goals"></section>
   </aside>
   <main class="page" tabindex="-1"></main>
@@ -152,15 +203,16 @@ export class App {
   private renderSidebar(): void {
     const t = this.t;
     const stats = courseStats(this.progress, this.course);
-    const cur = this.lesson?.id;
+    const cur = $(this.root, '.app').dataset.view === 'lab' ? this.labLesson?.id : this.lesson?.id;
     const mods = this.course.modules.map((m, mi) => {
       const open = m.id === this.openModule;
       const done = m.lessons.filter((l) => isLessonDone(this.progress, l)).length;
       const items = m.lessons.map((l) => {
         const isDone = isLessonDone(this.progress, l);
         const on = l.id === cur;
+        const labDone = this.labOn && !!l.lab && labProgress(this.lab, l).complete;
         return `<li><a class="lesson-link${on ? ' is-on' : ''}${isDone ? ' is-done' : ''}" href="#/${l.id}/1"${on ? ' aria-current="true"' : ''}>`
-          + `<span class="lesson-link__mark">${isDone ? icon('check', 11) : ''}</span><span>${escapeHtml(l.title)}</span></a></li>`;
+          + `<span class="lesson-link__mark">${isDone ? icon('check', 11) : ''}</span><span class="lesson-link__title">${escapeHtml(l.title)}</span>${labDone ? `<span class="lesson-link__lab" title="${t.labPracticed}">${icon('terminal', 12)}<span class="sr-only">${t.labPracticed}</span></span>` : ''}${this.levelMark(l)}</a></li>`;
       }).join('');
       return `<li class="mod${open ? ' is-open' : ''}" data-hue="${m.hue}">
         <button class="mod__head" data-act="module" data-id="${m.id}" aria-expanded="${open}">
@@ -182,6 +234,177 @@ export class App {
       </div>`;
   }
 
+  /** 目次に出す理解度の印。未着手のレッスンには出さない。 */
+  private levelMark(l: Lesson): string {
+    if (!this.masteryOn) return '';
+    const st = lessonStatus(this.mastery, this.progress, l, Date.now());
+    if (st.level === 'none' && !st.weak) return '';
+    // 目次は狭いので印は 1 つだけ。要復習があればそれを優先する
+    const [level, label] = st.weak ? ['weak', this.t.lvWeak] : [st.level, levelLabel2(this.t, st.level)];
+    return `<span class="lesson-link__lv"><span class="lvl" data-level="${level}">${label}</span></span>`;
+  }
+
+  private setMastery(m: Mastery): void {
+    this.mastery = m;
+    saveMastery(`course:${this.course.id}:mastery`, m);
+    this.renderSidebar();
+  }
+
+  /** 確認問題。最後のステップ（recap）に出す。答えるたびに、この部分だけを描き直す。 */
+  private checksHtml(): string {
+    const t = this.t, l = this.lesson!, checks = l.checks ?? [];
+    const round = this.mastery.round[l.id] ?? {};
+    const done = checks.filter((_, k) => k in round).length;
+    const items = checks.map((c, k) => {
+      const chosen = round[k], answered = chosen != null;
+      return `<div class="check${answered ? ' is-done' : ''}" data-k="${k}">
+        <p class="check__q"><span class="check__n">${k + 1}</span><span>${rich(c.question)}</span></p>
+        <div class="predict__opts" role="group">${c.options.map((o, j) => {
+          const cls = !answered ? '' : j === c.answer ? ' is-right' : j === chosen ? ' is-wrong' : ' is-off';
+          return `<button class="copt${cls}" data-act="check" data-k="${k}" data-c="${j}"${answered ? ' disabled' : ''}><span class="opt__k">${String.fromCharCode(65 + j)}</span><span>${rich(o)}</span>${answered && j === chosen ? `<span class="sr-only">(${t.yourAnswer})</span>` : ''}</button>`;
+        }).join('')}</div>
+        ${answered ? `<p class="predict__result check__result ${chosen === c.answer ? 'is-right' : 'is-wrong'}" tabindex="-1"><b>${chosen === c.answer ? t.correct : t.incorrect}</b> ${rich(c.explain)}</p>` : ''}
+      </div>`;
+    }).join('');
+    let sum = '';
+    if (done === checks.length) {
+      const right = checks.filter((c, k) => round[k] === c.answer).length;
+      const review = this.mastery.review[l.id];
+      const next = review && review.streak >= 1 ? ` · ${t.nextReview}: ${new Date(review.due).toLocaleDateString(this.course.lang, { month: 'numeric', day: 'numeric' })}` : '';
+      sum = `<div class="checks__sum"><p><b>${checks.length} ${t.checksOf} ${right} ${t.checksDone}</b>${next}</p><button class="chipbtn" data-act="check-retry">${t.checkRetry}</button></div>`;
+    }
+    return `<section class="checks" aria-labelledby="ck"><h3 class="eyebrow" id="ck">${icon('target', 12)}${t.checks}<span class="checks__pos">${done} / ${checks.length}</span></h3><p class="checks__lead">${t.checksLead}</p>${items}${sum}</section>`;
+  }
+
+  private answerCheck(k: number, choice: number): void {
+    this.setMastery(answerCheck(this.mastery, this.lesson!, k, choice, Date.now()));
+    $(this.root, '.checks').outerHTML = this.checksHtml();
+    this.root.querySelector<HTMLElement>(`.check[data-k="${k}"] .check__result`)?.focus({ preventScroll: true });
+  }
+
+  private retryChecks(): void {
+    this.setMastery(resetRound(this.mastery, this.lesson!.id));
+    $(this.root, '.checks').outerHTML = this.checksHtml();
+    this.root.querySelector<HTMLElement>('.copt')?.focus();
+  }
+
+  /* ───────── ハンズオン（ラボ） ───────── */
+
+  private setLab(s: LabState): void {
+    this.lab = s;
+    saveLab(`course:${this.course.id}:lab`, s);
+  }
+
+  /** 手順のカード 1 枚と、進み具合の表示だけを描き直す。 */
+  private redrawTask(k: number, focus?: string): void {
+    const l = this.labLesson!, page = $(this.root, '.page');
+    const card = page.querySelector<HTMLElement>(`.ltask[data-k="${k}"]`);
+    if (!card) return;
+    card.outerHTML = taskHtml(l, k, this.t, this.lab, this.pastes.get(`${l.id}:${k}`), !!this.tutor);
+    $(page, '.lab__pos').innerHTML = progressPill(this.t, this.lab, l);
+    $(page, '.lab__alldone').hidden = !labProgress(this.lab, l).complete;
+    this.renderSidebar();
+    if (focus) page.querySelector<HTMLElement>(`.ltask[data-k="${k}"] :is(${focus})`)?.focus({ preventScroll: true });
+  }
+
+  /** 書きかけの貼り付けを覚える（カードを描き直しても消えないように）。 */
+  private keepPaste(k: number, text: string): PasteState {
+    const id = `${this.labLesson!.id}:${k}`;
+    const p = this.pastes.get(id) ?? { text: '', results: [], secret: false, tried: false };
+    // 書き換えたら、前の照合の結果は捨てる（別の出力の結果として AI に渡さない）
+    if (p.text !== text) { p.results = []; p.tried = false; p.secret = false; }
+    p.text = text;
+    this.pastes.set(id, p);
+    return p;
+  }
+
+  private matchTask(k: number, text: string): void {
+    const l = this.labLesson!, task = l.lab!.tasks[k];
+    if (!task.expect) return;
+    this.labTask = k;
+    const p = this.keepPaste(k, text);
+    p.tried = true;
+    p.secret = findSecrets(normalize(text)).length > 0;
+    if (!text.trim()) { p.results = []; return this.redrawTask(k, '.lverify__msg'); }
+    const r = matchOutput(task.expect, text);
+    p.results = r.results;
+    if (r.ok) this.setLab(completeTask(this.lab, l.id, k, 'match', Date.now()));
+    this.redrawTask(k, '.lverify__msg');
+    this.announce(r.ok ? this.t.labPass : this.t.labFail);
+  }
+
+  /** 画面の外へも結果を伝える（読み上げ用）。 */
+  private announce(text: string): void {
+    const live = $(this.root, '#live');
+    live.textContent = '';
+    requestAnimationFrame(() => { live.textContent = text; });
+  }
+
+  private labAct(act: string, b: HTMLElement): void {
+    const l = this.labLesson;
+    if (!l?.lab) return;
+    const k = Number(b.dataset.k ?? b.closest<HTMLElement>('.ltask')?.dataset.k ?? this.labTask);
+    if (b.closest('.ltask')) this.labTask = k;
+    switch (act) {
+      case 'lab-copy': return void this.copyCode(b);
+      case 'lab-save': {
+        const f = l.lab.files?.[Number(b.dataset.f)];
+        if (!f) return;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([f.content], { type: 'text/plain' }));
+        a.download = f.path.split('/').pop()!;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        return;
+      }
+      case 'lab-predict':
+        this.setLab(answerLabPredict(this.lab, l.id, k, Number(b.dataset.c)));
+        this.redrawTask(k, '.lverify textarea, .lverify__alt button');
+        return this.announce(this.t.labPredictWait);
+      case 'lab-self':
+        this.setLab(completeTask(this.lab, l.id, k, 'self', Date.now()));
+        this.redrawTask(k, '.lverify__msg');
+        return this.announce(labProgress(this.lab, l).complete ? this.t.labAllDone : this.t.labPass);
+      case 'lab-redo':
+        this.setLab(resetTask(this.lab, l.id, k));
+        this.pastes.delete(`${l.id}:${k}`);
+        return this.redrawTask(k, '.copt, .lverify textarea, .lverify__alt button');
+      case 'lab-ask':
+        return this.tutor?.prefill(this.t.labAskDraft);
+      case 'lab-clean': {
+        this.setLab(markCleaned(this.lab, l.id, Date.now()));
+        $(this.root, '.lclean').outerHTML = cleanupHtml(l, this.t, this.lab);
+        return this.root.querySelector<HTMLElement>('.lclean [data-act="lab-clean"]')?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  private async copyCode(btn: HTMLElement): Promise<void> {
+    const pre = btn.closest('.cmd')!.querySelector('pre')!;
+    try {
+      await navigator.clipboard.writeText(pre.textContent ?? '');
+      btn.textContent = this.t.labCopied;
+      this.announce(this.t.labCopied);
+      setTimeout(() => { btn.textContent = this.t.labCopy; }, 1600);
+    } catch {
+      // クリップボードを使えない環境では、全文を選択して手でコピーできるようにする
+      const range = document.createRange();
+      range.selectNodeContents(pre);
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  }
+
+  /** レッスンの見出しに出す、ラボへの入口。進み具合が変わるので、ステップを表示するたびに描く。 */
+  private renderLabLink(): void {
+    const slot = this.root.querySelector<HTMLElement>('.lhead__lab');
+    const l = this.lesson;
+    if (!slot || !l) return;
+    slot.innerHTML = this.labOn && l.lab ? `<a class="modebtn" href="#/${l.id}/lab">${icon('terminal', 13)}${this.t.labMode}${progressPill(this.t, this.lab, l)}</a>` : '';
+    slot.hidden = !slot.innerHTML;
+  }
+
   /* ───────── レッスン ───────── */
 
   private mountLesson(f: Flat): void {
@@ -200,7 +423,7 @@ export class App {
           <li class="tag" data-hue="violet">${icon('list', 13)}${l.steps.length} ${t.steps}</li>
         </ul>
       </div>
-      <p class="subtitle">${escapeHtml(l.summary)}</p>`;
+      <p class="subtitle">${escapeHtml(l.summary)}</p><p class="lhead__lab" hidden></p>`;
     $(this.root, '.hud').innerHTML = l.metrics.map((k) => {
       const d = this.course.metrics[k];
       return `<div class="chip" data-metric="${k}" data-tone="neutral"><span class="chip__label">${d?.icon ? icon(d.icon, 11) : ''}${escapeHtml(d?.label ?? k)}</span><span class="chip__value">—</span></div>`;
@@ -257,9 +480,31 @@ export class App {
     this.renderTimeline();
     this.renderGoals();
     this.renderSidebar();
+    this.renderLabLink();
+    this.tutor?.sync();
     $(this.root, '#live').textContent = `${this.t.step} ${i + 1} / ${l.steps.length}: ${s.title}`;
     // 小さい画面では、貼り付いた図のすぐ下に解説の先頭が来るように戻す
     if (!fresh && matchMedia('(max-width: 899px), (max-height: 599px)').matches) $(this.root, '.guide').scrollIntoView({ block: 'start', behavior: this.reducedMq.matches ? 'auto' : 'smooth' });
+  }
+
+  /** AI との対話に渡す、いまのステップの見え方。指標とつまみは画面の表記のまま渡す。 */
+  private tutorView(): StepView | null {
+    const ll = this.labLesson;
+    if (ll?.lab?.tasks.length) {
+      const k = Math.max(0, Math.min(this.labTask, ll.lab.tasks.length - 1));
+      return { lesson: ll, stepIdx: 0, held: false, metrics: [], knobs: [], labContext: labContext(ll, k, this.lab, this.pastes.get(`${ll.id}:${k}`), this.course.lang) };
+    }
+    const l = this.lesson, i = this.stepIdx;
+    if (!l || i < 0) return null;
+    const s = l.steps[i];
+    // 画面は最初のステップの予測を止めないが、AI には未回答のあいだ答えを渡さない
+    const held = !!s.predict && !this.answered(i);
+    const values = this.metricsOf(i);
+    return {
+      lesson: l, stepIdx: i, held, choice: this.progress.answers[this.key(i)],
+      metrics: l.metrics.filter((k) => values[k] != null).map((k) => [this.course.metrics[k]?.label ?? k, this.fmt(k, values[k] ?? null)]),
+      knobs: (s.knobs ?? []).map((k) => { const v = this.knobsOf(i)[k.id]; return [k.label, k.format ? k.format(v) : `${v}${k.unit ?? ''}`]; }),
+    };
   }
 
   private touch(i: number): void {
@@ -320,7 +565,7 @@ export class App {
         ${predict}
         <div class="guide__rest"${held ? ' hidden' : ''}>
           <div class="guide__body">${s.body.map((p) => `<p>${rich(p)}</p>`).join('')}</div>
-          ${table}${takeaways}${knobs}${callout}${changes}
+          ${table}${takeaways}${knobs}${callout}${changes}${this.masteryOn && last && l.checks?.length ? this.checksHtml() : ''}${this.labOn && last && l.lab ? labCard(l, this.t, this.lab) : ''}
         </div>
       </div>
       <div class="guide__nav">
@@ -378,7 +623,12 @@ export class App {
     for (const f of scene.flows ?? []) { live.add(f.kind); f.pattern?.forEach((k) => live.add(k)); if (f.bounce) live.add(f.bounce); }
     $(this.root, '.legend').innerHTML = this.lesson!.legend.filter((k) => live.has(k)).map((k) => {
       const d = this.course.flowKinds[k];
-      return d ? `<span class="legend__item"><i class="legend__mark legend__mark--${d.shape}" style="--pk:var(--h-${d.hue}-pk)"></i>${escapeHtml(d.label)}</span>` : '';
+      if (!d) return '';
+      // 実物の絵の粒子（封筒・硬貨・鍵）は、図と同じ絵を凡例にも出す
+      const mark = PICTURE_SHAPES.has(d.shape)
+        ? `<svg class="legend__glyph" viewBox="-10 -8 20 16" aria-hidden="true" style="--pk:var(--h-${d.hue}-pk)"><g class="pkt pkt--${d.shape}">${particleSvg(d.shape)}</g></svg>`
+        : `<i class="legend__mark legend__mark--${d.shape}" style="--pk:var(--h-${d.hue}-pk)"></i>`;
+      return `<span class="legend__item">${mark}${escapeHtml(d.label)}</span>`;
     }).join('');
   }
 
@@ -441,6 +691,7 @@ export class App {
     this.renderTimeline();
     this.renderGoals();
     this.renderSidebar();
+    this.tutor?.sync();
     this.root.querySelector<HTMLElement>('.predict__result')?.setAttribute('tabindex', '-1');
     this.root.querySelector<HTMLElement>('.predict__result')?.focus();
   }
@@ -494,6 +745,7 @@ export class App {
     this.root.addEventListener('click', (ev) => {
       const b = (ev.target as Element).closest<HTMLElement>('[data-act]');
       if (!b) return;
+      if (b.dataset.act!.startsWith('lab-')) return this.labAct(b.dataset.act!, b);
       switch (b.dataset.act) {
         case 'skip': {
           // URL を変えずに本文へ移る（ハッシュを書き換えるとルーティングが走ってしまう）
@@ -504,6 +756,8 @@ export class App {
         case 'next': return this.next();
         case 'prev': return this.prev();
         case 'answer': return this.answer(Number(b.dataset.k));
+        case 'check': return this.answerCheck(Number(b.dataset.k), Number(b.dataset.c));
+        case 'check-retry': return this.retryChecks();
         case 'replay': return this.replay();
         case 'pause': return this.setPaused(!this.stage?.isPaused);
         case 'fit': return this.stage?.fit();
@@ -520,8 +774,31 @@ export class App {
       }
     });
 
+    // ラボ: 出力の照合。貼り付け欄で Ctrl / ⌘ + Enter でも送れる
+    this.root.addEventListener('submit', (ev) => {
+      const form = (ev.target as Element).closest<HTMLFormElement>('.lverify');
+      if (!form) return;
+      ev.preventDefault();
+      this.matchTask(Number(form.dataset.k), form.querySelector('textarea')!.value);
+    });
+    this.root.addEventListener('keydown', (ev) => {
+      const ta = ev.target as HTMLElement;
+      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && ta.matches?.('.lverify textarea')) { ev.preventDefault(); ta.closest<HTMLFormElement>('.lverify')!.requestSubmit(); }
+    });
+    this.root.addEventListener('focusin', (ev) => {
+      const card = (ev.target as Element).closest?.<HTMLElement>('.ltask');
+      if (card && this.labLesson) this.labTask = Number(card.dataset.k);
+    });
+
     this.root.addEventListener('input', (ev) => {
       const input = ev.target as HTMLInputElement;
+      if (input.matches('.lverify textarea')) {
+        const form = input.closest<HTMLElement>('.lverify')!;
+        this.keepPaste(Number(form.dataset.k), input.value);
+        // 前の照合の結果は、いまの中身のものではないので消す
+        form.querySelectorAll('.lverify__msg, .lres, .lverify__secret, .lverify__alt').forEach((n) => n.remove());
+        return;
+      }
       if (!input.dataset.knob) return;
       const i = this.stepIdx;
       this.knobsOf(i)[input.dataset.knob] = Number(input.value);
@@ -537,7 +814,7 @@ export class App {
       if (this.palette.isOpen) return;
       if (ev.key === 'Escape') return this.closeDrawer();
       const el = ev.target as HTMLElement;
-      if (ev.metaKey || ev.ctrlKey || ev.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable || el.closest?.('.tutor')) return;
       if ($(this.root, '.app').dataset.view !== 'learn') { if (ev.key === '/') { ev.preventDefault(); this.palette.open(); } return; }
       const rtl = getComputedStyle(document.documentElement).direction === 'rtl';
       switch (ev.key) {

@@ -1,8 +1,9 @@
 import type {
-  ActorEntity, BlockEntity, Course, CustomEntity, Entity, Hue, NoteEntity,
-  PanelEntity, QueueEntity, RenderCtx, Tone, ZoneEntity,
+  ActorEntity, BlockEntity, Course, CustomEntity, Entity, FigureEntity, Hue, NoteEntity,
+  PanelEntity, PropEntity, QueueEntity, RenderCtx, Tone, ZoneEntity,
 } from '../types';
 import { iconAt } from './icons';
+import { figureArt, propArt, type Art } from './props';
 import { project, type Projection, type Pt } from './project';
 
 export const esc = (s: string): string =>
@@ -71,12 +72,31 @@ const BLOCK = { a: 46, b: 23, h: 36 };
 const labelBelow = (e: BlockEntity): boolean =>
   e.kind === 'store' || textWidth(e.label ?? '', 12) + (e.sub ? 6 : 0) > 58 * (e.size ?? 1);
 
+/** メーターの全幅。描画（gaugeSvg）とカメラ合わせ（shapeOf）で同じ値を使う */
+function gaugeWidth(v: number, label: string | undefined): number {
+  return 54 + Math.ceil(textWidth(label ?? `${Math.round(v * 100)}%`, 10)) + 8 + 14;
+}
+/** 札の幅。tagSvg は中心 x に置くので、右端は x + tagWidth / 2 */
+const tagWidth = (tag: string): number => Math.ceil(textWidth(tag, 9.5)) + 12;
+/** 札の中心 x（描画と shapeOf で共有） */
+const tagX = {
+  iso: (a: number): number => a * 0.72,
+  flat: (w: number): number => w / 2 - 16,
+  art: (half: number): number => Math.min(half, 40) * 0.8,
+};
+/** gauge・tag を含めた右端（左右対称に広げる半幅） */
+function decoHalf(half: number, e: { gauge?: number; gaugeLabel?: string; tag?: string }, tx: number): number {
+  let h = half;
+  if (e.gauge != null) h = Math.max(h, gaugeWidth(e.gauge, e.gaugeLabel) / 2);
+  if (e.tag) h = Math.max(h, tx + tagWidth(e.tag) / 2);
+  return h;
+}
+
 function gaugeSvg(v: number, label: string | undefined, y: number): string {
   const w = 54;
   const tone = v >= 0.88 ? 'bad' : v >= 0.75 ? 'warn' : 'good';
   const text = label ?? `${Math.round(v * 100)}%`;
-  const tw = Math.ceil(textWidth(text, 10)) + 8;
-  const W = w + tw + 14;
+  const W = gaugeWidth(v, label);
   return `<g class="gauge gauge--${tone}" transform="translate(${-W / 2} ${y})">`
     + `<rect class="pill__drop" y="2" width="${W}" height="18" rx="9"/><rect class="pill__face" width="${W}" height="18" rx="9"/>`
     + `<rect class="gauge__track" x="7" y="6" width="${w}" height="6" rx="3"/>`
@@ -85,7 +105,7 @@ function gaugeSvg(v: number, label: string | undefined, y: number): string {
 }
 
 function tagSvg(tag: string, x: number, y: number): string {
-  const w = Math.ceil(textWidth(tag, 9.5)) + 12;
+  const w = tagWidth(tag);
   return `<g class="tag-badge" transform="translate(${x - w / 2} ${y})"><rect width="${w}" height="16" rx="4"/>`
     + `<text x="${w / 2}" y="8" font-size="9.5" text-anchor="middle" dominant-baseline="central">${esc(tag)}</text></g>`;
 }
@@ -138,7 +158,7 @@ function blockIso(e: BlockEntity, course: Course): string {
   const top = (e.kind === 'store' ? topY - b : -h - b);
   return body + text
     + (e.gauge != null ? gaugeSvg(e.gauge, e.gaugeLabel, top - 26) : '')
-    + (e.tag ? tagSvg(e.tag, a * 0.72, top + 2) : '')
+    + (e.tag ? tagSvg(e.tag, tagX.iso(a), top + 2) : '')
     + (e.pill ? pill(e.pill, 0, under, { small: true }) : '');
 }
 
@@ -160,7 +180,7 @@ function blockFlat(e: BlockEntity, course: Course): string {
     + `<text class="ent-label" style="fill:var(--h-${hue}-ink)" x="${tx}" y="${e.sub ? -6 : 1}" font-size="12.5" text-anchor="${anchor}" dominant-baseline="central">${esc(e.label ?? '')}</text>`
     + (e.sub ? `<text class="ent-sub" style="fill:var(--h-${hue}-ink)" x="${tx}" y="10" font-size="9.5" text-anchor="${anchor}" dominant-baseline="central">${esc(e.sub)}</text>` : '')
     + (e.gauge != null ? gaugeSvg(e.gauge, e.gaugeLabel, -h / 2 - 26) : '')
-    + (e.tag ? tagSvg(e.tag, w / 2 - 16, -h / 2 - 9) : '')
+    + (e.tag ? tagSvg(e.tag, tagX.flat(w), -h / 2 - 9) : '')
     + (e.pill ? pill(e.pill, 0, h / 2 + 18, { small: true }) : '');
 }
 
@@ -183,6 +203,55 @@ function actor(e: ActorEntity, course: Course, proj: Projection): string {
     + (e.label ? pill(e.label, 0, (proj === 'iso' ? 44 : 38), {}) : '')
     + (e.count ? pill(e.count, 0, cy - 34, { small: true, icon: 'users' }) : '')
     + (e.pill ? pill(e.pill, 0, (proj === 'iso' ? 68 : 62), { small: true }) : '');
+}
+
+/* ───────── figure / prop（実在の人・モノの絵） ───────── */
+
+/** 絵の下に積む文字（名前のピル・sub・注記のピル）の高さ。shapeOf と描画で同じ値を使う */
+function under(e: FigureEntity | PropEntity, art: Art): { label: number; sub: number; pill: number; end: number } {
+  let y = art.bottom + 4;
+  const label = y + 12;
+  if (e.label) y += 26;
+  const sub = y + 6;
+  if (e.sub) y += 15;
+  const pillY = y + 11;
+  if (e.pill) y += 24;
+  return { label, sub, pill: pillY, end: y + 2 };
+}
+
+function artOf(e: FigureEntity | PropEntity, course: Course): Art & { head?: number } {
+  if (e.kind === 'prop') return propArt(e.model, hueOf(course, e, 'slate'), e.units);
+  const base = hueOf(course, e, 'sand');
+  return figureArt(base, e.look?.outfit ?? base, e.look ?? {}, e.count ?? 1);
+}
+
+function artEntity(e: FigureEntity | PropEntity, course: Course): string {
+  const art = artOf(e, course);
+  const u = under(e, art);
+  const ic = iconOf(course, e);
+  let s = art.svg;
+  if (e.label) s += pill(e.label, 0, u.label, { icon: ic });
+  if (e.sub) s += `<text class="ent-sub ent-sub--below" x="0" y="${u.sub}" font-size="10" text-anchor="middle" dominant-baseline="central">${esc(e.sub)}</text>`;
+  if (e.pill) s += pill(e.pill, 0, u.pill, { small: true });
+  if (e.kind === 'figure' && e.say) s += pill(e.say, 0, (art.head ?? art.top) - 14, { icon: 'message' });
+  if (e.kind === 'prop' && e.gauge != null) s += gaugeSvg(e.gauge, e.gaugeLabel, art.top - 26);
+  if (e.tag) s += tagSvg(e.tag, tagX.art(art.half), art.top + 4);
+  return s;
+}
+
+function artShape(e: FigureEntity | PropEntity, course: Course): Shape {
+  const art = artOf(e, course);
+  const u = under(e, art);
+  // 名前のピルが絵より広いときは、カメラと重なりの判定に含める
+  let half = art.half;
+  if (e.label) half = Math.max(half, (textWidth(e.label, 11) + 18 + (iconOf(course, e) ? 15 : 0)) / 2);
+  if (e.pill) half = Math.max(half, (textWidth(e.pill, 10) + 18) / 2);
+  let top = art.top - 6;
+  if (e.kind === 'figure' && e.say) top = Math.min(top, (art.head ?? art.top) - 28);
+  if (e.kind === 'figure' && e.say) half = Math.max(half, (textWidth(e.say, 11) + 33) / 2);
+  if (e.kind === 'prop' && e.gauge != null) top = Math.min(top, art.top - 30);
+  half = decoHalf(half, { gauge: e.kind === 'prop' ? e.gauge : undefined, gaugeLabel: e.kind === 'prop' ? e.gaugeLabel : undefined, tag: e.tag }, tagX.art(art.half));
+  return { bounds: [-half - 6, top, half + 6, u.end], rx: art.rx, ry: art.ry, layer: 1 };
 }
 
 /* ───────── zone ───────── */
@@ -315,6 +384,8 @@ export function renderEntity(e: Entity, course: Course): string {
     case 'block':
     case 'store': return proj === 'iso' ? blockIso(e, course) : blockFlat(e, course);
     case 'actor': return actor(e, course, proj);
+    case 'figure':
+    case 'prop': return artEntity(e, course);
     case 'zone': return zone(e, course, proj);
     case 'queue': return queue(e, course);
     case 'panel': return panel(e, course);
@@ -324,6 +395,8 @@ export function renderEntity(e: Entity, course: Course): string {
       return r ? r.draw(e as CustomEntity, makeCtx(proj)) : '';
     }
   }
+  // 未知の kind（検証スクリプトがエラーにする）。描かずに済ませ、画面全体を壊さない
+  return '';
 }
 
 export function shapeOf(e: Entity, course: Course): Shape {
@@ -334,17 +407,21 @@ export function shapeOf(e: Entity, course: Course): Shape {
       const s = e.size ?? 1;
       if (proj === 'flat') {
         const w = FLAT.w * s, h = FLAT.h * s;
-        return { bounds: [-w / 2 - 4, -h / 2 - (e.gauge != null ? 30 : 6), w / 2 + 6, h / 2 + (e.pill ? 32 : 8)], rx: w / 2 + 7, ry: h / 2 + 7, rect: true, layer: 1 };
+        const hw = decoHalf(w / 2 + 6, e, tagX.flat(w));
+        return { bounds: [-Math.max(w / 2 + 4, hw), -h / 2 - (e.gauge != null ? 30 : 6), hw, h / 2 + (e.pill ? 32 : 8)], rx: w / 2 + 7, ry: h / 2 + 7, rect: true, layer: 1 };
       }
       const a = BLOCK.a * s, b = BLOCK.b * s, h = BLOCK.h * s;
       const out = labelBelow(e);
       const below = 8 + (out && e.label ? 24 : 0) + (out && e.sub ? 15 : 0) + (e.pill ? 22 : 0);
-      return { bounds: [-a - 6, -h - b - (e.gauge != null ? 30 : 6), a + 6, b + below], rx: a + 9, ry: b + 7, layer: 1 };
+      const hw = decoHalf(a + 6, e, tagX.iso(a));
+      return { bounds: [-hw, -h - b - (e.gauge != null ? 30 : 6), hw, b + below], rx: a + 9, ry: b + 7, layer: 1 };
     }
     case 'actor':
       return proj === 'iso'
         ? { bounds: [-46, e.count ? -70 : -48, 46, e.pill ? 82 : 58], rx: 46, ry: 25, layer: 1 }
         : { bounds: [-40, e.count ? -46 : -24, 40, e.pill ? 74 : 52], rx: 27, ry: 27, layer: 1 };
+    case 'figure':
+    case 'prop': return artShape(e, course);
     case 'zone': {
       const c = zoneCorners(e, proj);
       const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]);
@@ -371,6 +448,7 @@ export function shapeOf(e: Entity, course: Course): Shape {
         : { bounds: b, rx: rad, ry: rad, layer: 1 };
     }
   }
+  return { bounds: [-40, -40, 40, 40], rx: 40, ry: 40, layer: 1 };
 }
 
 /** center から toward へ向かう線が図形の縁と交わる点。リンクの端を図形の外に出すために使う。 */

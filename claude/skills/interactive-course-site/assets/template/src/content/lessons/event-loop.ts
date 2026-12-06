@@ -288,4 +288,188 @@ export const eventLoop: Lesson = {
       }),
     },
   ],
+  checks: [
+    {
+      question: '3 秒かかる `sortRows()` の途中で、ボタンを押しました。そのあいだに起きることは？',
+      options: ['クリックの処理が割り込んで先に走る', 'クリックは待たされ、画面も描き直されない', 'クリックは捨てられ、なかったことになる'],
+      answer: 1,
+      explain: 'スレッドは 1 本で、関数は終わるまで割り込まれません。クリックは消えずに待ちますが、そのあいだ描画も止まります。',
+      goal: 0,
+    },
+    {
+      question: '`sortRows()` の実行中に、クリックが 3 件たまりました。終わってスタックが空になると、イベントループはどう取るでしょう？',
+      options: ['先頭の 1 件だけを取る', '3 件をまとめて取る', '最後に届いた 1 件を取る'],
+      answer: 0,
+      explain: '規則は「スタックが空になったら、キューから次を 1 つ取る」です。1 件終わるごとにスタックが空になり、届いた順に 1 件ずつ進みます。',
+      goal: 1,
+    },
+    {
+      question: '`fetch` で、応答まで 2 秒かかる通信を始めました。応答を待つ 2 秒間、メインスレッドは？',
+      options: ['通信を待ち続け、ほかの仕事はできない', '2 秒のあいだ通信の様子を見に行き続ける', '空いていて、クリックや描画をこなせる'],
+      answer: 2,
+      explain: '待ち時間はブラウザの Web API の側で過ぎます。メインスレッドは預けた時点で手が空き、応答が届くと、続きの処理が実行を待つ列に入ります。',
+      goal: 2,
+    },
+    {
+      question: '`setTimeout` で A、`then` で B を登録し、B の中で `then` により C を登録しました。出力の順は？',
+      options: ['B → A → C', 'B → C → A', 'A → B → C'],
+      answer: 1,
+      explain: 'マイクロタスクは空になるまで全部実行されるので、B の中で足した C も A より先です。タスクの A は、そのあとで 1 つ取られます。',
+      goal: 3,
+    },
+    {
+      question: '10 万行の並べ替え結果を、少しずつ表（DOM）に描き足したい。どの方法で固まりを防ぐでしょう？',
+      options: ['刻んで、タスクとして並べ直す', 'Web Worker に渡す', '処理の途中に `await Promise.resolve()` をはさむ'],
+      answer: 0,
+      explain: 'Worker は DOM に触れないので、画面を少しずつ更新する仕事は刻むほうが向きます。解決済みの Promise を `await` しても続きはマイクロタスクで、描画の機会をはさみません。',
+      goal: 4,
+    },
+  ],
+  lab: {
+    title: '実行の順番を、自分の端末で確かめる',
+    summary: '図で見た「1 本のスレッド」「2 つの列」「刻む」を、Node.js の小さなスクリプトで起こします。Node.js には描画がないので、10 ms ごとのタイマーを描画の代わりに置き、それがどれだけ待たされたかを測ります。',
+    minutes: 15,
+    cost: 'なし',
+    requires: [{ name: 'Node.js 20 以上', check: 'node --version' }],
+    files: [
+      {
+        path: 'order.mjs',
+        note: '同期の処理、タイマー、Promise の実行順を見る',
+        content: `console.log('A');
+setTimeout(() => console.log('B'), 0);
+Promise.resolve().then(() => console.log('C'));
+console.log('D');
+`,
+      },
+      {
+        path: 'block.mjs',
+        note: '10 ms のタイマーを仕掛けてから、メインスレッドをふさぐ',
+        content: `const block = Number(process.env.BLOCK ?? 200);
+const t0 = performance.now();
+setTimeout(() => console.log(\`timer(10 ms) fired after \${Math.round(performance.now() - t0)} ms\`), 10);
+while (performance.now() - t0 < block) { /* 重い処理の代わり */ }
+console.log(\`blocked for \${block} ms\`);
+`,
+      },
+      {
+        path: 'starve.mjs',
+        note: 'マイクロタスクが、次のマイクロタスクを足し続ける',
+        content: `const spin = Number(process.env.SPIN ?? 300);
+const t0 = performance.now();
+let n = 0;
+setTimeout(() => console.log(\`timer(0 ms) fired after \${Math.round(performance.now() - t0)} ms / microtasks: \${n}\`), 0);
+const again = () => { n++; if (performance.now() - t0 < spin) Promise.resolve().then(again); };
+Promise.resolve().then(again);
+`,
+      },
+      {
+        path: 'chunk.mjs',
+        note: '合計 300 ms の仕事を刻み、10 ms ごとのタイマー（描画の代わり）が最大でどれだけ待たされたかを測る',
+        content: `const chunk = Number(process.env.CHUNK ?? 300), work = 300;
+// YIELD=task: 合間にタスクキューへ戻る（setTimeout） / YIELD=micro: await するだけ（マイクロタスク）
+const pause = process.env.YIELD === 'micro' ? () => Promise.resolve() : () => new Promise((r) => setTimeout(r, 0));
+
+let last = performance.now(), maxGap = 0;
+const frame = setInterval(() => { const now = performance.now(); maxGap = Math.max(maxGap, now - last); last = now; }, 10);
+
+const t0 = performance.now();
+for (let done = 0; done < work; done += chunk) {
+  const until = performance.now() + Math.min(chunk, work - done);
+  while (performance.now() < until) { /* 重い処理の代わり */ }
+  await pause();
+}
+const total = Math.round(performance.now() - t0);
+await new Promise((r) => setTimeout(r, 15)); // 最後の「描画」を待ってから止める
+clearInterval(frame);
+console.log(\`chunk: \${chunk} ms / max gap: \${Math.round(maxGap)} ms / total: \${total} ms\`);
+`,
+      },
+    ],
+    tasks: [
+      {
+        kind: 'do',
+        title: '4 つの出力の順番を確かめる',
+        why: '`order.mjs` は、同期の処理 2 つのあいだに、0 ms のタイマーと Promise を 1 つずつ登録します。出力される順番を見ます。',
+        run: 'node order.mjs',
+        predict: {
+          question: '`order.mjs` は、どの順で出力するでしょう？',
+          options: ['A → B → C → D', 'A → D → B → C', 'A → D → C → B'],
+          answer: 2,
+          explain: '同期の A と D が先です。スタックが空になると、まずマイクロタスクの C、そのあとでタスクの B が取られます。',
+        },
+        expect: { checks: [{ label: 'A → D → C → B の順に出力される', re: '^A\\nD\\nC\\nB$', flags: '' }], sample: 'A\nD\nC\nB' },
+        explain: '登録した順は B が先でしたが、実行は C が先でした。==マイクロタスクキュー== は、==タスクキュー== より先に空にされます。',
+        trouble: [{ symptom: '`Cannot find module` と出る', fix: 'ファイルを置いたディレクトリで実行しているかを確かめます。`ls` で `order.mjs` が見えるはずです。' }],
+        goal: 3, step: 6,
+      },
+      {
+        kind: 'do',
+        title: '10 ms のタイマーを、200 ms 待たせる',
+        why: '`block.mjs` は、10 ms のタイマーを仕掛けた直後に、==メインスレッド== を 200 ms ふさぎます。タイマーが実際に動くまでの時間を見ます。',
+        run: 'node block.mjs',
+        predict: {
+          question: '10 ms のタイマーは、仕掛けてから何 ms 後に動くでしょう？',
+          options: ['約 10 ms 後（ふさいでいる途中で割り込む）', '約 200 ms 後（ふさぎ終わってから）', '動かない（期限を過ぎたので捨てられる）'],
+          answer: 1,
+          explain: 'タイマーの期限が来ても、実行中の処理には割り込めません。スタックが空になってから、列の先頭として取られます。',
+        },
+        expect: { checks: [{ label: 'タイマーが 200 ms 以上たってから動いた', re: 'fired after [2-9]\\d\\d ms' }], sample: 'blocked for 200 ms\ntimer(10 ms) fired after 203 ms' },
+        explain: '10 ms という数字は「最短でこの時間は待つ」という意味でした。[[event-loop#2|画面が固まるステップ]] で、クリックが待たされたのと同じことが起きています。',
+        goal: 0, step: 5,
+      },
+      {
+        kind: 'break',
+        title: 'マイクロタスクで列をふさぐ',
+        why: '`starve.mjs` は、マイクロタスクの中で次のマイクロタスクを足すことを 300 ms 続けます。1 つ 1 つは一瞬で終わる処理です。最初に仕掛けた 0 ms のタイマーが、いつ動くかを見ます。',
+        run: 'node starve.mjs',
+        predict: {
+          question: '0 ms のタイマーは、いつ動くでしょう？',
+          options: ['すぐ（最初のマイクロタスクの次）', 'マイクロタスクの合間に、順番が回ってきたとき', '約 300 ms 後（マイクロタスクが尽きてから）'],
+          answer: 2,
+          explain: 'マイクロタスクは、空になるまで全部実行されます。途中で足された分も含まれるので、足し続けるかぎり、タスクの順番は来ません。',
+        },
+        expect: {
+          checks: [{ label: 'タイマーが 300 ms 以上たってから動いた', re: 'fired after [3-9]\\d\\d ms' }, { label: 'そのあいだに、マイクロタスクが 1000 回以上実行された', re: 'microtasks: \\d{4,}' }],
+          sample: 'timer(0 ms) fired after 300 ms / microtasks: 6098216',
+        },
+        explain: '細かく分かれていても、マイクロタスクのままでは合間ができません。ブラウザなら、このあいだ描画もクリックも止まります。',
+        goal: 3, step: 7,
+      },
+      {
+        kind: 'do',
+        title: '刻まずに 300 ms の仕事をする',
+        why: '`chunk.mjs` は、10 ms ごとのタイマーを描画の代わりに動かしながら、300 ms の仕事をします。まず、刻まない（1 かたまり 300 ms）ときの `max gap`（タイマーが待たされた最大の時間）を見ます。',
+        run: 'node chunk.mjs',
+        expect: { checks: [{ label: 'max gap が 300 ms 以上', re: 'max gap: [3-9]\\d\\d ms' }], sample: 'chunk: 300 ms / max gap: 300 ms / total: 300 ms' },
+        explain: '10 ms ごとに動くはずのタイマーが、300 ms 待たされました。これが、==ロングタスク== のあいだに画面が固まるということです。',
+        goal: 4, step: 8,
+      },
+      {
+        kind: 'break',
+        title: 'await をはさんで、刻んだつもりになる',
+        why: '同じ仕事を 10 ms ずつに刻みます。ただし、合間にするのは `await Promise.resolve()` だけです（`YIELD=micro`）。`max gap` がどうなるかを見ます。',
+        run: 'CHUNK=10 YIELD=micro node chunk.mjs',
+        predict: {
+          question: '10 ms ずつに刻んで、合間に `await` をはさみました。`max gap` は？',
+          options: ['約 10 ms（刻んだ分だけ短くなる）', '約 300 ms（刻む前と変わらない）'],
+          answer: 1,
+          explain: '`await` の続きはマイクロタスクです。タスクキューに並んだタイマーには、仕事が全部終わるまで順番が回りません。',
+        },
+        expect: { checks: [{ label: '10 ms ずつに刻んでいる', re: 'chunk: 10 ms' }, { label: 'それでも max gap が 300 ms 以上', re: 'max gap: [3-9]\\d\\d ms' }], sample: 'chunk: 10 ms / max gap: 300 ms / total: 300 ms' },
+        explain: '刻み方ではなく、**合間にどの列へ戻るか**が効いています。手を離すなら、タスクとして並べ直す必要があります。',
+        trouble: [{ symptom: 'Windows のコマンドプロンプトで `CHUNK=10` がエラーになる', fix: 'PowerShell なら `$env:CHUNK=10; $env:YIELD="micro"; node chunk.mjs`、または WSL や Git Bash で実行します。' }],
+        goal: 4, step: 7,
+      },
+      {
+        kind: 'explore',
+        title: 'max gap を 50 ms 未満にする',
+        why: '`chunk.mjs` の環境変数を自分で選んで、10 ms ごとのタイマーが 50 ms 以上待たされないようにします。合計の時間（`total`）がどう変わるかも見てください。',
+        hint: '合間にタスクキューへ戻る（`YIELD` を指定しない）ようにして、`CHUNK` を小さくします。',
+        expect: { checks: [{ label: 'max gap が 50 ms 未満', re: 'max gap: [1-4]?\\d ms' }], sample: 'chunk: 25 ms / max gap: 26 ms / total: 316 ms' },
+        explain: '1 かたまりを短くするほど合間は増えますが、戻るたびの手間で `total` は少し伸びます。[[event-loop#8|仕事を刻むステップ]] のつまみで見たトレードオフです。',
+        goal: 4, step: 8,
+      },
+    ],
+    cleanup: { run: 'rm -f order.mjs block.mjs starve.mjs chunk.mjs', note: '起動したままのものはありません。置いたファイルを消すだけです。' },
+  },
 };

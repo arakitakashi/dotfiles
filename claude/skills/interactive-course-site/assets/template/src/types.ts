@@ -37,6 +37,21 @@ export interface Course {
   flowKinds: Record<string, FlowKindDef>;
   /** 用語集。本文の ==用語== はここに定義が必要（検証スクリプトが確認する） */
   glossary: Record<string, string>;
+  /**
+   * AI との対話の窓（解説カードの下）。既定で出る。false にすると出さない。
+   * 読者が自分の API キーを入れて使う。キーがなければ、貼り付け用の質問文を作る。
+   */
+  tutor?: boolean;
+  /**
+   * 学習理解度の管理。true にすると、レッスン末の確認問題（Lesson.checks）、理解度のページ、
+   * 間隔を空けた復習の提案、AI による説明の採点が有効になる。既定は false（何も出ない）。
+   */
+  mastery?: boolean;
+  /**
+   * ハンズオン。true にすると、レッスンごとのラボ（Lesson.lab）、ラボの一覧のページ、
+   * 貼り付けた出力の照合が有効になる。既定は false（何も出ない）。
+   */
+  handsOn?: boolean;
   /** 題材固有の図形。Entity.kind = 'custom' から名前で参照する */
   renderers?: Record<string, CustomRenderer>;
 }
@@ -62,6 +77,103 @@ export interface Lesson {
   /** 学習目標。step（1 始まり）に到達するとチェックが点く */
   goals: Goal[];
   steps: Step[];
+  /**
+   * 確認問題（3〜5 問が目安、多くて 6 問）。Course.mastery が true のとき、最後のステップ（recap）に出る。
+   * 学習目標ごとに理解度を記録するので、各問題を 1 つの目標に結び付ける。
+   */
+  checks?: Check[];
+  /**
+   * ハンズオンのラボ。Course.handsOn が true のとき、レッスンの「手を動かす」から開く。
+   * 図で見た変化を、読者が自分の環境で起こして確かめる。手元で動かせないレッスンには置かなくてよい。
+   */
+  lab?: Lab;
+}
+
+export interface Lab {
+  title: string;
+  /** 何を自分の手で確かめるかを 1〜2 文で */
+  summary: string;
+  minutes: number;
+  /** 費用。かからないなら「なし」と書く。課金がある場合は目安の額と、後片付けで止まることを書く */
+  cost: string;
+  /** 必要な道具。check は、入っていることと版を確かめるコマンド */
+  requires: LabRequirement[];
+  /** 読者が作業用のディレクトリに置くファイル。画面からコピー・保存でき、`npm run lab` でも書き出せる */
+  files?: LabFile[];
+  /** 手順（3〜8 個）。1 手順 = コマンド 1 つと狙い 1 つ */
+  tasks: LabTask[];
+  /** 後片付け。起動したものを止め、作ったものを消すコマンド */
+  cleanup: { run: string; note?: string };
+}
+
+export interface LabRequirement {
+  name: string;
+  check: string;
+  note?: string;
+}
+
+export interface LabFile {
+  /** 作業用のディレクトリからの相対パス */
+  path: string;
+  content: string;
+  /** このファイルが何をするものかを 1 文で */
+  note?: string;
+}
+
+/** do = 手順どおりに動かす / break = わざと壊して失敗を起こす / explore = コマンドを自分で考える */
+export type LabTaskKind = 'do' | 'break' | 'explore';
+
+export interface LabTask {
+  kind: LabTaskKind;
+  /** 見出し。何を起こすか、何を確かめるか */
+  title: string;
+  /** 狙い。なぜこれを実行するのか、どこを見るのかを 1〜2 文で */
+  why: string;
+  /** 実行するコマンド（複数行可）。explore では省いてよい（読者が自分で組み立てる） */
+  run?: string;
+  /** explore のヒント。畳んで出す */
+  hint?: string;
+  /** 実行前の予測。答えるまで、出力の例と貼り付け欄を出さない */
+  predict?: Predict;
+  /** 出力の照合。省くと自己申告（「できた」を押す）になる */
+  expect?: LabExpect;
+  /** 何が起きたかの説明。手順を終えたあとに出る */
+  explain: string;
+  /** よくあるつまずきと直し方 */
+  trouble?: { symptom: string; fix: string }[];
+  /** 対応する学習目標。Lesson.goals の添字（0 始まり） */
+  goal?: number;
+  /** 対応する図のステップ（1 始まり）。「図ではここ」のリンクになる */
+  step?: number;
+}
+
+export interface LabExpect {
+  /** 貼り付けた出力が満たすべき条件。すべて満たすと完了になる */
+  checks: LabCheck[];
+  /** 書き手が実際に実行して得た出力。検証スクリプトが、この出力が checks を満たすことを確かめる */
+  sample: string;
+}
+
+export interface LabCheck {
+  /** 読者に見せる条件の説明。例: 「ステータスが 429」 */
+  label: string;
+  /** 正規表現（文字列）。環境で変わる値（時刻、ID、ポート）に依存させない */
+  re: string;
+  flags?: string;
+  /** true にすると「含まれていないこと」を条件にする */
+  absent?: boolean;
+}
+
+export interface Check {
+  question: string;
+  /** 選択肢（3〜4 個）。誤答は、ありがちな誤解から作る */
+  options: string[];
+  /** 正解の添字（0 始まり） */
+  answer: number;
+  /** 答え合わせの 1〜2 文。正誤どちらでも読んで意味が通るように書く */
+  explain: string;
+  /** 確かめる学習目標。Lesson.goals の添字（0 始まり） */
+  goal: number;
 }
 
 export interface Goal {
@@ -147,10 +259,16 @@ export interface RoleDef {
   name?: string;
 }
 
+/**
+ * 粒子の形。dot / square / ring / diamond は抽象的な印。
+ * letter（封筒）/ sealed（鍵つき封筒）/ coin（硬貨）/ key（鍵）は実物の絵で、メッセージ・暗号文・お金・鍵の受け渡しに使う。
+ */
+export type FlowShape = 'dot' | 'square' | 'ring' | 'diamond' | 'letter' | 'sealed' | 'coin' | 'key';
+
 export interface FlowKindDef {
   label: string;
   hue: Hue;
-  shape: 'dot' | 'square' | 'ring' | 'diamond';
+  shape: FlowShape;
 }
 
 /* ───────── シーン ───────── */
@@ -196,6 +314,65 @@ export interface ActorEntity extends EntityBase {
   /** 群衆として見せる人数ラベル（'1,000 人' など） */
   count?: string;
   pill?: string;
+}
+
+/** 人物の見た目。省略した項目は既定（服は役割の色、髪は short、肌は 1、持ち物なし）になる */
+export interface FigureLook {
+  /** 服の色。省略時は role の色 */
+  outfit?: Hue;
+  hair?: 'short' | 'long' | 'bun' | 'cap' | 'none';
+  /** 肌の色の段階（1〜3） */
+  skin?: 1 | 2 | 3;
+  /** 手に持つ物 */
+  holds?: 'phone' | 'laptop' | 'card';
+}
+
+/**
+ * 実在の人物。台座の上に立つ人形として描く。
+ * 抽象的な「利用者」の記号で済むなら actor、誰なのか（Alice、攻撃者、窓口の係）が物語に効くなら figure。
+ */
+export interface FigureEntity extends EntityBase {
+  kind: 'figure';
+  look?: FigureLook;
+  /** 並べて描く人数（1〜5）。群衆や「同じ立場の人たち」を見せる */
+  count?: number;
+  /** 頭の上の吹き出し（「残高？」など）。短く */
+  say?: string;
+  /** 下に出す短い注記 */
+  pill?: string;
+  tag?: string;
+}
+
+/** prop の組み込みの絵の名前。engine/props.ts の PROP_MODELS と一致させる */
+export type PropModel =
+  | 'tower' // 基地局の鉄塔（電波の弧が動く）
+  | 'bank' // 銀行（柱と三角屋根の建物）
+  | 'rack' // サーバーラック（units で台数）
+  | 'database' // 積み重ねた円盤
+  | 'phone' // スマートフォン
+  | 'laptop' // ノート PC
+  | 'house' // 家
+  | 'building' // ビル・会社・事業者（units で階数）
+  | 'satellite' // 人工衛星
+  | 'router' // ルーター・Wi-Fi
+  | 'cloud'; // 雲（クラウド・インターネット）
+
+/**
+ * 実在の建物・機器・組織。model で組み込みの絵を選ぶ。名前は下のピルに出る。
+ * 抽象的な仕組み（キュー・スタック・処理の工程）は block / queue を使う。
+ */
+export interface PropEntity extends EntityBase {
+  kind: 'prop';
+  model: PropModel;
+  /** rack の台数（1〜4）、building の階数（2〜8）。他の絵には付けない */
+  units?: number;
+  /** 0〜1。上に小さなメーターを出す */
+  gauge?: number;
+  gaugeLabel?: string;
+  /** 下に出す短い注記 */
+  pill?: string;
+  /** 小さな状態タグ（'DOWN' など） */
+  tag?: string;
 }
 
 export interface ZoneEntity extends EntityBase {
@@ -250,6 +427,8 @@ export interface CustomEntity extends EntityBase {
 export type Entity =
   | BlockEntity
   | ActorEntity
+  | FigureEntity
+  | PropEntity
   | ZoneEntity
   | QueueEntity
   | PanelEntity
