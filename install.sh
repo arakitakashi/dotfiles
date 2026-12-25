@@ -28,9 +28,6 @@ if [ ! -d "$DOTFILES/tmux/.tmux/plugins/tpm" ]; then
   git clone https://github.com/tmux-plugins/tpm "$DOTFILES/tmux/.tmux/plugins/tpm"
 fi
 
-# Neovim
-link "$DOTFILES/nvim" "$HOME/.config/nvim"
-
 # herdr（~/.config/herdr はソケット・ログ等のランタイムファイルを含むため config.toml のみリンクする）
 link "$DOTFILES/herdr/config.toml" "$HOME/.config/herdr/config.toml"
 
