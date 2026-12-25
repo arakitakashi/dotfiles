@@ -19,7 +19,6 @@ git clone https://github.com/arakitakashi/dotfiles.git ~/dotfiles
 |---|---|---|
 | `shell/` | zsh 設定 | `~/.zshrc` |
 | `tmux/` | tmux 設定（tpm は install.sh が clone） | `~/.tmux.conf` ほか |
-| `nvim/` | Neovim 設定（LazyVim ベース） | `~/.config/nvim` |
 | `ghostty/` | Ghostty 設定 | `~/Library/Application Support/com.mitchellh.ghostty/config` |
 | `lazygit/` | lazygit 設定 | `~/Library/Application Support/lazygit` |
 | `vscode/` | VS Code 設定・キーバインド | `~/Library/Application Support/Code/User/` |
